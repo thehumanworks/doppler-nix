@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# doppler-auth-sync: run a command whose login file is shared across machines through one
+# Doppler secret. See `doppler-auth-sync --help`. Needs bash 4.2+, jq 1.6+, flock
+# (util-linux), coreutils and the doppler CLI; without a Doppler login it just runs the command.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: doppler-auth-sync [--preset pi|codex] [options] -- COMMAND [ARGS...]
+       doppler-auth-sync [--preset pi|codex] [options] --pull | --push
+
+Runs COMMAND with the secrets of one Doppler config, and shares its login file
+(an auth.json) across machines through one secret in that config:
+
+  - Before COMMAND starts, credentials that are newer in Doppler are merged
+    into the file.
+  - After it exits (also after Ctrl-C, SIGTERM or SIGHUP), the secret is read
+    again and written back only if something is newer locally. The later
+    --time-key wins; a credential without one (an API key) wins only if it
+    changed during the run. A sync never deletes a credential.
+
+The secret holds {"<envelope>": <file>, "meta": {"lastRefreshed": <ms>}}. A
+secret without <envelope> (the file pasted into Doppler as it is) is taken as
+the file and wrapped on the first write-back. Without a Doppler login (doppler
+login or DOPPLER_TOKEN), COMMAND runs on its own.
+
+Without COMMAND, for a shell that cannot be wrapped (a dev shell):
+  --pull   do only the first step, then print the file's path
+  --push   do only the second step (and --remove-on-exit). A credential
+           without a later --time-key wins if it differs from
+           DOPPLER_AUTH_SYNC_BASE (the file as it was after --pull), or from
+           Doppler's copy when that variable is not set.
+
+Presets (options given explicitly win):
+  pi     agents/pi PI_AUTH_JSON, ${PI_CODING_AGENT_DIR:-~/.pi/agent}/auth.json,
+         envelope piAuthJson, per provider by expires, removed on exit
+  codex  agents/codex CODEX_AUTH_JSON, ${CODEX_HOME:-~/.codex}/auth.json,
+         envelope codexAuthJson, whole file by last_refresh, flock auth.lock
+
+Options:
+  -p, --project NAME     Doppler project
+  -c, --config NAME      Doppler config
+  -s, --secret NAME      secret that holds the file
+  -f, --file PATH        the login file (a leading ~/ is your home directory)
+  -e, --envelope KEY     key the file is stored under in the secret
+  -t, --time-key KEY     key whose later value marks the newer copy: a number
+                         or an ISO 8601 UTC time (default: expires)
+      --per-entry        the file is an object of credentials, each merged on
+                         its own, e.g. one per provider (default)
+      --whole-file       the whole file is one credential
+      --lock-dir PATH    the lock directory COMMAND takes on the file, as
+                         proper-lockfile does (default: FILE.lock)
+      --lock-file PATH   flock this file instead
+      --remove-on-exit   delete the file after a successful write-back, unless
+                         another run on this machine still uses it
+      --keep-on-exit     keep the file (default)
+      --only-secrets NAME  pass only these secrets to COMMAND (repeatable)
+      --name NAME        prefix for messages (default: the command's name)
+  -h, --help             show this help
+
+Examples:
+  doppler-auth-sync --preset pi -- pi
+  alias codex='doppler-auth-sync --preset codex -- command codex'
+EOF
+}
+
+name=
+warn() { printf '%s: %s\n' "${name:-doppler-auth-sync}" "$*" >&2 || true; }
+die() {
+  warn "$*"
+  exit 2
+}
+
+args=("$@")
+preset='' project='' config='' secret='' file='' envelope='' time_key='' per_entry='' remove=''
+lock_dir='' lock_file='' action=run
+only=()
+value_of() { (($# >= 2)) || die "$1 needs a value"; }
+while (($#)); do
+  case $1 in
+  --preset) value_of "$@" && preset=$2 && shift 2 ;;
+  -p | --project) value_of "$@" && project=$2 && shift 2 ;;
+  -c | --config) value_of "$@" && config=$2 && shift 2 ;;
+  -s | --secret) value_of "$@" && secret=$2 && shift 2 ;;
+  -f | --file) value_of "$@" && file=$2 && shift 2 ;;
+  -e | --envelope) value_of "$@" && envelope=$2 && shift 2 ;;
+  -t | --time-key) value_of "$@" && time_key=$2 && shift 2 ;;
+  --per-entry) per_entry=true && shift ;;
+  --whole-file) per_entry=false && shift ;;
+  --lock-dir) value_of "$@" && lock_dir=$2 && shift 2 ;;
+  --lock-file) value_of "$@" && lock_file=$2 && shift 2 ;;
+  --remove-on-exit) remove=1 && shift ;;
+  --keep-on-exit) remove=0 && shift ;;
+  --only-secrets) value_of "$@" && only+=("$2") && shift 2 ;;
+  --name) value_of "$@" && name=$2 && shift 2 ;;
+  --pull) action=pull && shift ;;
+  --push) action=push && shift ;;
+  -h | --help) usage && exit 0 ;;
+  --) shift && break ;;
+  *) die "unknown option $1 (see --help)" ;;
+  esac
+done
+if [[ $action == run ]]; then
+  (($#)) || die "no command given (see --help)"
+else
+  (($# == 0)) || die "--$action takes no command"
+fi
+[[ -z $lock_dir || -z $lock_file ]] || die "--lock-dir and --lock-file exclude each other"
+
+case $preset in
+"") ;;
+pi)
+  dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+  : "${name:=pi}" "${project:=agents}" "${config:=pi}" "${secret:=PI_AUTH_JSON}"
+  : "${file:=$dir/auth.json}" "${envelope:=piAuthJson}" "${time_key:=expires}"
+  : "${per_entry:=true}" "${remove:=1}"
+  ;;
+codex)
+  dir=${CODEX_HOME:-$HOME/.codex}
+  : "${name:=codex}" "${project:=agents}" "${config:=codex}" "${secret:=CODEX_AUTH_JSON}"
+  : "${file:=$dir/auth.json}" "${envelope:=codexAuthJson}" "${time_key:=last_refresh}"
+  : "${per_entry:=false}" "${remove:=0}"
+  [[ -n $lock_dir ]] || : "${lock_file:=$dir/auth.lock}"
+  ;;
+*) die "unknown preset $preset (pi, codex)" ;;
+esac
+: "${name:=$(basename -- "${1:-doppler-auth-sync}")}" "${time_key:=expires}" "${per_entry:=true}" "${remove:=0}"
+for option in project config secret file envelope; do
+  [[ -n ${!option} ]] || die "--$option is required (or use --preset)"
+done
+for option in file lock_dir lock_file; do
+  case ${!option} in
+  \~/*) printf -v "$option" '%s' "$HOME/${!option#??}" ;;
+  esac
+done
+
+# The PATH COMMAND gets: a wrapper may prepend this script's own tools to PATH and keep
+# the caller's in DOPPLER_AUTH_SYNC_PATH.
+program_path=${DOPPLER_AUTH_SYNC_PATH:-$PATH}
+
+# Stage 1: restart under `doppler run`, which puts the config's secrets in the environment.
+if [[ ${DOPPLER_AUTH_SYNC_STAGE:-} != run ]]; then
+  if ! command -v doppler >/dev/null ||
+    [[ -z ${DOPPLER_TOKEN:-} && -z $(doppler configure get token --plain 2>/dev/null) ]]; then
+    if [[ $action != run ]]; then
+      warn "no Doppler login; not syncing $file"
+      exit 0
+    fi
+    warn "no Doppler login; starting without $project/$config secrets"
+    export PATH=$program_path
+    exec "$@"
+  fi
+  # The synced secret may not exist yet: the first write-back creates it.
+  only_args=()
+  if [[ $action != run ]]; then
+    only_args=(--only-secrets "$secret" --no-exit-on-missing-only-secrets)
+  elif ((${#only[@]})); then
+    for s in "${only[@]}" "$secret"; do only_args+=(--only-secrets "$s"); done
+    only_args+=(--no-exit-on-missing-only-secrets)
+  fi
+  export DOPPLER_AUTH_SYNC_STAGE=run DOPPLER_AUTH_SYNC_PATH=$program_path
+  exec doppler run --project "$project" --config "$config" ${only_args[@]+"${only_args[@]}"} \
+    -- "$(realpath -- "${BASH_SOURCE[0]}")" "${args[@]}"
+fi
+
+# Stage 2: sync the file around COMMAND.
+push_base=${DOPPLER_AUTH_SYNC_BASE-}
+unset DOPPLER_AUTH_SYNC_STAGE DOPPLER_AUTH_SYNC_PATH DOPPLER_AUTH_SYNC_BASE
+scope=(--project "$project" --config "$config")
+pulled=${!secret:-}
+unset "$secret" # COMMAND reads the file, not this variable
+
+mkdir -p -- "$(dirname -- "$file")"
+dir=$(cd -- "$(dirname -- "$file")" && pwd -P)
+file=$dir/$(basename -- "$file")
+if [[ -e $file ]]; then
+  file=$(realpath -- "$file") # a symlinked file is locked at its target
+fi
+if [[ -n $lock_file ]]; then
+  lock_kind=flock lock=$lock_file
+else
+  lock_kind=mkdir lock=${lock_dir:-$file.lock}
+fi
+
+# Every run holds a shared lock on the file's directory; only the last one to exit can
+# take it exclusively, so only that one removes the file.
+exec {sessions}<"$dir"
+flock -s "$sessions"
+
+# COMMAND's own lock on the file: a proper-lockfile directory (abandoned after 10 s
+# untouched) or an flock on a file.
+held=
+unlock() {
+  if [[ -n $held ]]; then
+    if [[ $lock_kind == flock ]]; then
+      exec {lockfd}>&-
+    else
+      rmdir -- "$lock" 2>/dev/null || true
+    fi
+    held=
+  fi
+}
+trap unlock EXIT
+lock() {
+  local i mtime now
+  if [[ $lock_kind == flock ]]; then
+    if exec {lockfd}>>"$lock"; then
+      if flock -x -w 10 "$lockfd"; then
+        held=1
+        return 0
+      fi
+      exec {lockfd}>&-
+    fi
+  else
+    for ((i = 0; i < 100; i++)); do
+      if mkdir -- "$lock" 2>/dev/null; then
+        held=1
+        return 0
+      fi
+      printf -v now '%(%s)T' -1
+      if [[ -d $lock ]] &&
+        mtime=$(stat -c %Y -- "$lock" 2>/dev/null || stat -f %m -- "$lock" 2>/dev/null) &&
+        ((now - mtime > 10)) && rmdir -- "$lock" 2>/dev/null; then
+        continue
+      fi
+      sleep 0.1
+    done
+  fi
+  warn "$lock is held by another process; not syncing $secret"
+  return 1
+}
+
+# Merges the file with the Doppler copy. Inputs come from the environment, never argv:
+# LOCAL (the file), REMOTE (the secret, maybe empty) and, for `push`, BASE (the file as
+# synced before COMMAND ran). Prints {error} or the result.
+merge_jq=$(
+  cat <<'JQ'
+def fail($why): error("sync: \($why)");
+def parse($what):
+  (if test("^\\s*$") then {} else (try fromjson catch null) end)
+  | if type == "object" then . else fail("\($what) is not a JSON object") end;
+
+# The file as credentials by name: with $entries each entry is one (Pi: one per provider),
+# otherwise the whole file is a single credential (Codex).
+def split($what):
+  if $entries then
+    (if all(.[]; type == "object") then . else fail("\($what) is not an object of credentials") end)
+  elif . == {} then {}
+  else { "": . } end;
+def join: if $entries then . else (.[""] // {}) end;
+
+# A time to compare: a number as-is, or an ISO 8601 UTC time ("...Z", any fraction) in seconds.
+def stamp:
+  if type == "number" then .
+  elif type == "string" then
+    ((capture("^(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?<f>\\.[0-9]+)?Z$")
+      | (.s + "Z" | fromdateiso8601) + ("0\(.f // "")" | tonumber)) // null)
+  else null end;
+
+# The copy to keep of one credential. A refreshing credential records when in .[$k] (an
+# expiry or a refresh time): the later one wins, since it holds the current refresh token.
+# Any other difference (an API key, equal times) goes to the local copy only if it changed
+# since the last sync ($b); otherwise Doppler's copy wins. A credential missing on one side
+# is kept: a sync never deletes one.
+def newer($l; $r; $b):
+  if $r == null then $l
+  elif $l == null then $r
+  else
+    ($l[$k] | stamp) as $lt
+    | ($r[$k] | stamp) as $rt
+    | if $lt != null and $rt != null and $lt != $rt then (if $lt > $rt then $l else $r end)
+      elif $l != $b then $l
+      else $r end
+  end;
+def merge($l; $r; $b):
+  reduce (($l + $r) | keys[]) as $p ({}; .[$p] = newer($l[$p]; $r[$p]; $b[$p]));
+
+try (
+  (env.LOCAL | parse("the local file") | split("the local file")) as $local
+  # The secret is { <$e>: file, meta: { lastRefreshed } }. A secret without <$e> (the file
+  # pasted into Doppler as it is) is the file itself, wrapped on the first write-back.
+  | (env.REMOTE | parse("the Doppler secret")) as $doc
+  | ($doc | has($e)) as $wrapped
+  | (if $wrapped then $doc[$e] else $doc end
+      | if type == "object" then . else fail("\($e) in the Doppler secret is not a JSON object") end
+      | split("the Doppler secret")) as $remote
+  | (if $wrapped and ($doc.meta | type) == "object" then $doc.meta.lastRefreshed else null end) as $refreshed
+  | if $mode == "pull" then
+      merge($local; $remote; $local) as $merged
+      | { lastRefreshed: $refreshed, file: ($merged | join), changed: ($merged != $local) }
+    else
+      (env.BASE | parse("the synced file") | split("the synced file")) as $base
+      | merge($local; $remote; $base) as $merged
+      | {
+          lastRefreshed: $refreshed,
+          value: (
+            if $merged != $remote or ($wrapped | not) and $merged != {} then
+              { ($e): ($merged | join), meta: { lastRefreshed: (now * 1000 | floor) } }
+            else null end
+          )
+        }
+    end
+) catch (
+  # Only report messages written here: jq's own errors can quote parts of the input.
+  if type == "string" and startswith("sync: ") then { error: .[6:] }
+  else { error: "unexpected data" } end
+)
+JQ
+)
+merge() { # MODE; LOCAL, REMOTE and BASE in the environment
+  jq -nc --arg mode "$1" --arg e "$envelope" --arg k "$time_key" --argjson entries "$per_entry" \
+    "$merge_jq" 2>/dev/null | grep .
+}
+field() { OUT=$1 jq -nr --arg f "$2" '(env.OUT | fromjson)[$f] // empty | if type == "string" then . else tojson end'; }
+
+# Merge newer Doppler credentials into the file; BASE is the file afterwards.
+base=
+refreshed=
+if [[ $action == push ]]; then
+  base=$push_base
+elif lock; then
+  base=$(cat -- "$file" 2>/dev/null || true)
+  if ! out=$(LOCAL=$base REMOTE=$pulled merge pull); then
+    warn "could not merge $secret into $file"
+  elif err=$(field "$out" error) && [[ -n $err ]]; then
+    warn "$err; left $file as it is"
+  else
+    refreshed=$(field "$out" lastRefreshed)
+    base=$(field "$out" file)
+    tmp=
+    if [[ $(field "$out" changed) == true ]] &&
+      ! { tmp=$(mktemp -- "$file.XXXXXX") && jq . <<<"$base" >"$tmp" && mv -f -- "$tmp" "$file"; }; then
+      warn "could not write $file"
+      rm -f -- "$tmp"
+    fi
+  fi
+  unlock
+fi
+
+if [[ $action == pull ]]; then
+  printf '%s\n' "$file"
+  exit 0
+fi
+
+status=0
+if [[ $action == run ]]; then
+  # Outlive the signal that ends COMMAND, so its credentials are still written back.
+  trap : INT TERM HUP
+  PATH=$program_path "$@" {sessions}<&- || status=$?
+  trap - INT TERM HUP
+fi
+
+# Write back credentials that are newer locally than in Doppler now.
+current=
+synced=
+if ! remote=$(doppler secrets get "$secret" "${scope[@]}" --raw --plain --no-exit-on-missing-secret --silent); then
+  warn "could not read $secret from Doppler; newer credentials stay in $file until the next run"
+elif lock; then
+  current=$(cat -- "$file" 2>/dev/null || true)
+  unlock
+  if ! out=$(LOCAL=$current REMOTE=$remote BASE=$base merge push); then
+    warn "could not merge $file into $secret"
+  elif err=$(field "$out" error) && [[ -n $err ]]; then
+    warn "$err; not writing back $secret"
+  else
+    latest=$(field "$out" lastRefreshed)
+    if [[ -n $refreshed && -n $latest && $latest != "$refreshed" ]]; then
+      warn "$secret was updated by another run during this one; the newer copy of each credential won"
+    fi
+    if ! value=$(field "$out" value) || [[ -z $value ]]; then
+      synced=1
+    elif printf '%s' "$value" | doppler secrets set "$secret" "${scope[@]}" --silent >/dev/null; then
+      synced=1
+      warn "wrote newer credentials back to $secret"
+    else
+      warn "could not write $secret to Doppler; newer credentials stay in $file until the next run"
+    fi
+  fi
+fi
+
+# Remove the file once Doppler holds all of it, unless another run still uses it.
+if [[ $remove == 1 && -n $synced ]] && flock -x -n "$sessions" && lock; then
+  if [[ $(cat -- "$file" 2>/dev/null || true) == "$current" ]]; then
+    rm -f -- "$file"
+  else
+    warn "$file changed during the write-back; keeping it until the next run"
+  fi
+  unlock
+fi
+exit "$status"

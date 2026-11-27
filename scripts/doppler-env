@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# doppler-env: print the secrets of one Doppler config as `export` lines for a shell to
+# eval. See `doppler-env --help`. Needs bash 4.2+, jq 1.6+ and the doppler CLI.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: eval "$(doppler-env [options])"
+
+Prints one `export NAME='value'` line per secret of a Doppler config, quoted
+for bash and zsh, so the current shell can load them:
+
+  eval "$(doppler-env --project backend --config dev)"
+
+Without a Doppler login (doppler login or DOPPLER_TOKEN), or when Doppler
+cannot be reached, it prints nothing, says why on stderr and exits 0: the
+shell starts without the secrets.
+
+Options:
+  -p, --project NAME       Doppler project (default: doppler's own, e.g.
+                           DOPPLER_PROJECT or `doppler setup`)
+  -c, --config NAME        Doppler config (default: doppler's own)
+      --only-secrets NAME  print only these secrets (repeatable); by default
+                           all of them, with DOPPLER_PROJECT, DOPPLER_CONFIG
+                           and DOPPLER_ENVIRONMENT as `doppler run` sets them
+      --name NAME          prefix for messages (default: doppler-env)
+  -h, --help               show this help
+EOF
+}
+
+name=doppler-env project='' config=''
+only=()
+warn() { printf '%s: %s\n' "$name" "$*" >&2 || true; }
+die() {
+  warn "$*"
+  exit 2
+}
+value_of() { (($# >= 2)) || die "$1 needs a value"; }
+while (($#)); do
+  case $1 in
+  -p | --project) value_of "$@" && project=$2 && shift 2 ;;
+  -c | --config) value_of "$@" && config=$2 && shift 2 ;;
+  --only-secrets) value_of "$@" && only+=("$2") && shift 2 ;;
+  --name) value_of "$@" && name=$2 && shift 2 ;;
+  -h | --help) usage && exit 0 ;;
+  *) die "unknown option $1 (see --help)" ;;
+  esac
+done
+
+scope=()
+[[ -z $project ]] || scope+=(--project "$project")
+[[ -z $config ]] || scope+=(--config "$config")
+label=${project:-default}/${config:-default}
+
+if ! command -v doppler >/dev/null ||
+  [[ -z ${DOPPLER_TOKEN:-} && -z $(doppler configure get token --plain 2>/dev/null) ]]; then
+  warn "no Doppler login; continuing without $label secrets"
+  exit 0
+fi
+if ! secrets=$(doppler secrets download ${scope[@]+"${scope[@]}"} --no-file --format json); then
+  warn "could not read $label from Doppler; continuing without its secrets"
+  exit 0
+fi
+
+# Values reach jq through the environment, never argv. Names that are not shell
+# identifiers are skipped: they cannot be exported.
+if ! SECRETS=$secrets jq -rn '
+  ($ARGS.positional) as $only
+  | (try (env.SECRETS | fromjson) catch null)
+  | if type != "object" then error("not an object") else . end
+  | to_entries[]
+  | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))
+  | select(($only | length) == 0 or (.key as $k | any($only[]; . == $k)))
+  | "export \(.key)=\(.value | tostring | @sh)"
+' --args ${only[@]+"${only[@]}"} 2>/dev/null; then
+  warn "Doppler returned no usable secrets for $label"
+fi
