@@ -89,6 +89,7 @@ pkgs.runCommand "doppler-nix-tests"
     nativeBuildInputs = [
       pkgs.bashInteractive
       pkgs.jq
+      pkgs.procps
       pkgs.shellcheck
       pkgs.zsh
     ];

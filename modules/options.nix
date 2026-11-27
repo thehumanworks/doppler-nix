@@ -37,6 +37,7 @@ let
       lockDir = nullOr types.str "Lock directory the program takes on the file (default: `<file>.lock`).";
       lockFile = nullOr types.str "File the program locks with `flock` instead.";
       ephemeral = nullOr types.bool "Whether to delete the file once its last user exits and Doppler holds all of it.";
+      syncInterval = nullOr types.ints.unsigned "Seconds between reads of the secret while the program runs (default: 30); 0 syncs only before and after it.";
       flags = mkOption {
         type = types.listOf types.str;
         default = [ ];

@@ -14,10 +14,20 @@ Runs COMMAND with the secrets of one Doppler config, and shares its login file
 
   - Before COMMAND starts, credentials that are newer in Doppler are merged
     into the file.
+  - While it runs, a change to the file is written back within 2 seconds,
+    and the secret is read every --sync-interval seconds for credentials
+    newer than the file's, so a refresh token that the provider replaces at
+    each refresh stays current on every machine. Messages wait until
+    COMMAND exits, and what COMMAND removes from the file stays out of it.
   - After it exits (also after Ctrl-C, SIGTERM or SIGHUP), the secret is read
     again and written back only if something is newer locally. The later
     --time-key wins; a credential without one (an API key) wins only if it
-    changed during the run. A sync never deletes a credential.
+    changed since the last sync. A sync never deletes a credential, so a
+    logout lasts until the next run.
+
+Only what runs under this command is synced this way. A login made with the
+program on its own is synced by the next run if its --time-key is later (an
+OAuth login); an API key saved that way is replaced by Doppler's copy.
 
 The secret holds {"<envelope>": <file>, "meta": {"lastRefreshed": <ms>}}. A
 secret without <envelope> (the file pasted into Doppler as it is) is taken as
@@ -26,14 +36,15 @@ login or DOPPLER_TOKEN), COMMAND runs on its own.
 
 Without COMMAND, for a shell that cannot be wrapped (a dev shell):
   --pull   do only the first step, then print the file's path
-  --push   do only the second step (and --remove-on-exit). A credential
+  --push   do only the last step (and --remove-on-exit). A credential
            without a later --time-key wins if it differs from
            DOPPLER_AUTH_SYNC_BASE (the file as it was after --pull), or from
            Doppler's copy when that variable is not set.
 
 Presets (options given explicitly win):
   pi     agents/pi PI_AUTH_JSON, ${PI_CODING_AGENT_DIR:-~/.pi/agent}/auth.json,
-         envelope piAuthJson, per provider by expires, removed on exit
+         envelope piAuthJson, per provider by expires, removed on exit;
+         log in with `pi auth login PROVIDER` (`pi login` is a prompt)
   codex  agents/codex CODEX_AUTH_JSON, ${CODEX_HOME:-~/.codex}/auth.json,
          envelope codexAuthJson, whole file by last_refresh, flock auth.lock
 
@@ -54,6 +65,8 @@ Options:
       --remove-on-exit   delete the file after a successful write-back, unless
                          another run on this machine still uses it
       --keep-on-exit     keep the file (default)
+      --sync-interval SECONDS  how often the secret is read while COMMAND
+                         runs (default 30); 0 syncs only before and after
       --only-secrets NAME  pass only these secrets to COMMAND (repeatable)
       --name NAME        prefix for messages (default: the command's name)
   -h, --help             show this help
@@ -73,7 +86,7 @@ die() {
 
 args=("$@")
 preset='' project='' config='' secret='' file='' envelope='' time_key='' per_entry='' remove=''
-lock_dir='' lock_file='' action=run
+lock_dir='' lock_file='' action=run sync_interval=30
 only=()
 value_of() { (($# >= 2)) || die "$1 needs a value"; }
 while (($#)); do
@@ -91,6 +104,7 @@ while (($#)); do
   --lock-file) value_of "$@" && lock_file=$2 && shift 2 ;;
   --remove-on-exit) remove=1 && shift ;;
   --keep-on-exit) remove=0 && shift ;;
+  --sync-interval) value_of "$@" && sync_interval=$2 && shift 2 ;;
   --only-secrets) value_of "$@" && only+=("$2") && shift 2 ;;
   --name) value_of "$@" && name=$2 && shift 2 ;;
   --pull) action=pull && shift ;;
@@ -106,6 +120,8 @@ else
   (($# == 0)) || die "--$action takes no command"
 fi
 [[ -z $lock_dir || -z $lock_file ]] || die "--lock-dir and --lock-file exclude each other"
+[[ $sync_interval =~ ^[0-9]{1,6}$ ]] || die "--sync-interval takes a whole number of seconds"
+sync_interval=$((10#$sync_interval))
 
 case $preset in
 "") ;;
@@ -188,8 +204,10 @@ exec {sessions}<"$dir"
 flock -s "$sessions"
 
 # COMMAND's own lock on the file: a proper-lockfile directory (abandoned after 10 s
-# untouched) or an flock on a file.
+# untouched) or an flock on a file. While COMMAND runs, the sync waits less and never takes
+# over an abandoned lock: COMMAND may be holding it through a slow refresh.
 held=
+lock_tries=100 lock_steal=1
 unlock() {
   if [[ -n $held ]]; then
     if [[ $lock_kind == flock ]]; then
@@ -205,20 +223,20 @@ lock() {
   local i mtime now
   if [[ $lock_kind == flock ]]; then
     if exec {lockfd}>>"$lock"; then
-      if flock -x -w 10 "$lockfd"; then
+      if flock -x -w "$((lock_tries / 10))" "$lockfd"; then
         held=1
         return 0
       fi
       exec {lockfd}>&-
     fi
   else
-    for ((i = 0; i < 100; i++)); do
+    for ((i = 0; i < lock_tries; i++)); do
       if mkdir -- "$lock" 2>/dev/null; then
         held=1
         return 0
       fi
       printf -v now '%(%s)T' -1
-      if [[ -d $lock ]] &&
+      if [[ -n $lock_steal && -d $lock ]] &&
         mtime=$(stat -c %Y -- "$lock" 2>/dev/null || stat -f %m -- "$lock" 2>/dev/null) &&
         ((now - mtime > 10)) && rmdir -- "$lock" 2>/dev/null; then
         continue
@@ -291,8 +309,15 @@ try (
     else
       (env.BASE | parse("the synced file") | split("the synced file")) as $base
       | merge($local; $remote; $base) as $merged
+      # A credential COMMAND removed since the last sync (a logout) stays out of the file
+      # while COMMAND runs; Doppler keeps it, since a sync never deletes one.
+      | [$base | keys[] | select(. as $p | $local | has($p) | not)] as $gone
+      | ($merged | delpaths([$gone[] | [.]])) as $kept
       | {
           lastRefreshed: $refreshed,
+          merged: ($merged | join),
+          file: ($kept | join),
+          changed: ($kept != $local),
           value: (
             if $merged != $remote or ($wrapped | not) and $merged != {} then
               { ($e): ($merged | join), meta: { lastRefreshed: (now * 1000 | floor) } }
@@ -342,12 +367,116 @@ if [[ $action == pull ]]; then
   exit 0
 fi
 
+# While COMMAND runs, a background sync keeps the file and the secret in step: a change to
+# the file is written back within $tick seconds, and the secret is read every
+# $sync_interval seconds. It prints nothing, since COMMAND may own the terminal; on SIGUSR1
+# it hands back BASE, the secret's lastRefreshed and its messages, NUL-separated.
+notes=
+note() { [[ $'\n'$notes == *$'\n'"$1"$'\n'* ]] || notes+=$1$'\n'; }
+sync_step() { # NOW: the file as last read, without the lock
+  local remote current out err written merged value latest tmp
+  if ! remote=$(doppler secrets get "$secret" "${scope[@]}" --raw --plain --no-exit-on-missing-secret --silent); then
+    note "could not read $secret from Doppler during the run"
+    return 0
+  fi
+  [[ $now != "$seen" || $remote != "$seen_remote" || -n $dirty ]] || return 0
+  lock || return 0
+  current=$(cat -- "$file" 2>/dev/null || true)
+  if ! out=$(LOCAL=$current REMOTE=$remote BASE=$base merge push); then
+    unlock
+    note "could not merge $file with $secret during the run"
+    seen=$current seen_remote=$remote
+    return 0
+  elif err=$(field "$out" error) && [[ -n $err ]]; then
+    unlock
+    note "$err; did not sync $secret during the run"
+    seen=$current seen_remote=$remote
+    return 0
+  fi
+  if [[ $(field "$out" changed) == true ]]; then
+    written=$(field "$out" file) tmp=
+    if ! { tmp=$(mktemp -- "$file.XXXXXX") && jq . <<<"$written" >"$tmp" && mv -f -- "$tmp" "$file"; }; then
+      note "could not write $file during the run"
+      rm -f -- "$tmp"
+    fi
+  fi
+  seen=$(cat -- "$file" 2>/dev/null || true) seen_remote=$remote
+  unlock
+  latest=$(field "$out" lastRefreshed)
+  if [[ -n $refreshed && -n $latest && $latest != "$refreshed" ]]; then
+    note "$secret was updated by another run during this one; the newer copy of each credential won"
+  fi
+  [[ -z $latest ]] || refreshed=$latest
+  merged=$(field "$out" merged)
+  if ! value=$(field "$out" value) || [[ -z $value ]]; then
+    base=$merged dirty=''
+  elif printf '%s' "$value" | doppler secrets set "$secret" "${scope[@]}" --silent >/dev/null; then
+    base=$merged dirty='' seen_remote=$value
+    refreshed=$(VALUE=$value jq -nr '(env.VALUE | fromjson).meta.lastRefreshed // empty')
+    note "wrote newer credentials back to $secret during the run"
+  else
+    dirty=1 # BASE stays, so the next try still knows what changed here
+    note "could not write $secret to Doppler during the run"
+  fi
+}
+sync_loop() {
+  set +e
+  trap '' INT HUP TERM # COMMAND's signals; this one stops only when told
+  trap 'sync_stop=1' USR1
+  trap unlock EXIT
+  exec {sessions}<&-
+  warn() { note "$*"; }
+  lock_tries=30 lock_steal=
+  local tick=$((sync_interval < 2 ? sync_interval : 2)) polls=0 every sleeper
+  every=$(((sync_interval + tick - 1) / tick))
+  sync_stop=
+  printf '%s\n' "$BASHPID"
+  while [[ -z $sync_stop ]] && kill -0 "$$" 2>/dev/null; do
+    sleep "$tick" >/dev/null 2>&1 &
+    sleeper=$!
+    [[ -n $sync_stop ]] || wait "$sleeper"
+    kill "$sleeper" 2>/dev/null
+    [[ -z $sync_stop ]] || break
+    now=$(cat -- "$file" 2>/dev/null || true)
+    if [[ $now != "$seen" ]] || ((++polls >= every)); then
+      polls=0
+      sync_step
+    fi
+  done
+  printf '%s\0%s\0%s\0' "$base" "$refreshed" "$notes"
+}
+
 status=0
 if [[ $action == run ]]; then
+  sync_pid=
+  if ((sync_interval > 0)); then
+    seen=$(cat -- "$file" 2>/dev/null || true) seen_remote=$pulled dirty=''
+    if ! { exec {sync_out}< <(sync_loop 2>/dev/null) &&
+      IFS= read -r -t 5 -u "$sync_out" sync_pid && [[ $sync_pid =~ ^[0-9]+$ ]]; }; then
+      sync_pid=
+      [[ -z ${sync_out:-} ]] || exec {sync_out}<&- # a late start then ends on SIGPIPE
+      sync_out=
+    fi
+  fi
+  [[ -n ${sync_out:-} ]] || exec {sync_out}</dev/null
   # Outlive the signal that ends COMMAND, so its credentials are still written back.
   trap : INT TERM HUP
-  PATH=$program_path "$@" {sessions}<&- || status=$?
+  PATH=$program_path "$@" {sessions}<&- {sync_out}<&- || status=$?
   trap - INT TERM HUP
+  if [[ -n $sync_pid ]]; then
+    kill -USR1 "$sync_pid" 2>/dev/null || true
+    if IFS= read -r -d '' -u "$sync_out" sync_base && IFS= read -r -d '' -u "$sync_out" sync_refreshed &&
+      IFS= read -r -d '' -u "$sync_out" notes; then
+      base=$sync_base refreshed=$sync_refreshed
+      while IFS= read -r line; do
+        [[ -z $line ]] || warn "$line"
+      done <<<"$notes"
+    else
+      notes=
+      warn "the sync during the run stopped early; syncing now"
+    fi
+  fi
+  exec {sync_out}<&-
 fi
 
 # Write back credentials that are newer locally than in Doppler now.
@@ -364,8 +493,9 @@ elif lock; then
     warn "$err; not writing back $secret"
   else
     latest=$(field "$out" lastRefreshed)
-    if [[ -n $refreshed && -n $latest && $latest != "$refreshed" ]]; then
-      warn "$secret was updated by another run during this one; the newer copy of each credential won"
+    message="$secret was updated by another run during this one; the newer copy of each credential won"
+    if [[ -n $refreshed && -n $latest && $latest != "$refreshed" && $'\n'$notes != *$'\n'"$message"$'\n'* ]]; then
+      warn "$message"
     fi
     if ! value=$(field "$out" value) || [[ -z $value ]]; then
       synced=1

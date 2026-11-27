@@ -121,6 +121,79 @@ is "~/ is the home directory; the file is kept" "$(compact ~/.tool/auth.json)" '
 FAKE_DOPPLER_NO_LOGIN=1 PROBE='echo "${API_KEY-unset}" >"$OUT"' "$LAUNCHER_tool" 2>/dev/null
 is "no login: the program runs" "$(cat "$OUT")" "unset"
 
+echo "== doppler-auth-sync while the command runs"
+reset
+live=("$TOOLS/bin/doppler-auth-sync" --preset pi --sync-interval 1)
+pi_secret() { secret agents pi PI_AUTH_JSON | jq -c ".piAuthJson$1"; }
+# Waits up to 10 s for a command to print the expected text; prints what it last printed.
+until_is() { # EXPECTED COMMAND...
+  local got i
+  for ((i = 0; i < 50; i++)); do
+    got=$("${@:2}" 2>/dev/null) && [[ $got == "$1" ]] && break
+    sleep 0.2
+  done
+  printf '%s' "$got"
+}
+export -f secret pi_secret until_is
+put agents pi '{"PI_AUTH_JSON": "{\"piAuthJson\": {\"openai\": {\"access\": \"a1\", \"expires\": 100}, \"other\": {\"access\": \"o1\", \"expires\": 100}}}"}'
+"${live[@]}" -- bash -c '
+  f=~/.pi/agent/auth.json
+  jq ".openai = {access: \"a2\", expires: 200}" $f >$f.new && mv $f.new $f
+  until_is "\"a2\"" pi_secret .openai.access >"$OUT"; echo >>"$OUT"
+  store=$FAKE_DOPPLER/agents.pi.json
+  jq ".PI_AUTH_JSON |= (fromjson | .piAuthJson.other = {access: \"o3\", expires: 300} | tojson)" $store >$store.new
+  mv $store.new $store
+  until_is "\"o3\"" jq -c .other.access $f >>"$OUT"; echo >>"$OUT"
+  jq "del(.openai)" $f >$f.new && mv $f.new $f
+  sleep 2.5
+  jq -c keys $f >>"$OUT"
+  echo "the command ends" >&2' 2>"$T/err"
+is "a change to the file reaches Doppler while the command runs" "$(sed -n 1p "$OUT")" '"a2"'
+is "a newer credential in Doppler reaches the file while it runs" "$(sed -n 2p "$OUT")" '"o3"'
+is "a credential the command removed stays out of the file while it runs" "$(sed -n 3p "$OUT")" '["other"]'
+is "and Doppler keeps it" "$(pi_secret .openai.access)" '"a2"'
+is "messages wait until the command exits" "$(head -n 1 "$T/err")" "the command ends"
+has "and say what was written back" "$(cat "$T/err")" "pi: wrote newer credentials back to PI_AUTH_JSON during the run"
+
+# A key written back during the run, then changed in Doppler: the exit write-back knows the
+# file's copy is the one already synced, and keeps Doppler's.
+put agents pi '{"PI_AUTH_JSON": "{\"piAuthJson\": {\"anthropic\": {\"key\": \"k1\"}}}"}'
+"${live[@]}" -- bash -c '
+  f=~/.pi/agent/auth.json
+  echo "{\"anthropic\": {\"key\": \"k2\"}}" >$f
+  until_is "\"k2\"" pi_secret .anthropic.key >/dev/null
+  store=$FAKE_DOPPLER/agents.pi.json
+  jq ".PI_AUTH_JSON |= (fromjson | .piAuthJson.anthropic.key = \"k3\" | tojson)" $store >$store.new
+  mv $store.new $store' 2>/dev/null
+is "a key changed in Doppler after the last sync is not undone at exit" "$(pi_secret .anthropic.key)" '"k3"'
+
+# Doppler unreachable for a while: the change is written back once it is back.
+put agents pi '{"PI_AUTH_JSON": "{\"piAuthJson\": {\"openai\": {\"access\": \"a1\", \"expires\": 100}}}"}'
+"${live[@]}" -- bash -c '
+  f=~/.pi/agent/auth.json store=$FAKE_DOPPLER/agents.pi.json
+  mv $store $store.away
+  echo "{\"openai\": {\"access\": \"a2\", \"expires\": 200}}" >$f
+  sleep 2.5
+  mv $store.away $store
+  until_is "\"a2\"" pi_secret .openai.access >"$OUT"' 2>"$T/err"
+is "Doppler unreachable for a while: the change is written back once it is back" "$(cat "$OUT")" '"a2"'
+has "and the run says it could not reach it" "$(cat "$T/err")" "pi: could not read PI_AUTH_JSON from Doppler during the run"
+
+marker=marker-$RANDOM$RANDOM
+"${live[@]}" -- bash -c 'sleep 1.5; :' "$marker" 2>/dev/null
+is "no sync outlives the run" "$(pgrep -c -f -- "$marker" || true)" 0
+
+put agents pi '{"PI_AUTH_JSON": "{\"piAuthJson\": {\"openai\": {\"access\": \"a1\", \"expires\": 100}}}"}'
+"$TOOLS/bin/doppler-auth-sync" --preset pi --sync-interval 0 -- bash -c '
+  f=~/.pi/agent/auth.json
+  echo "{\"openai\": {\"access\": \"a2\", \"expires\": 200}}" >$f
+  sleep 2.5
+  pi_secret .openai.access >"$OUT"' 2>/dev/null
+is "--sync-interval 0: nothing is written back during the run" "$(cat "$OUT")" '"a1"'
+is "only at exit" "$(pi_secret .openai.access)" '"a2"'
+err=$("$TOOLS/bin/doppler-auth-sync" --preset pi --sync-interval 1.5 -- true 2>&1) && code=0 || code=$?
+is "a fractional --sync-interval is refused" "$code/$err" "2/doppler-auth-sync: --sync-interval takes a whole number of seconds"
+
 echo "== doppler-auth-sync --pull and --push"
 reset
 sync=("$TOOLS/bin/doppler-auth-sync" -p app -c dev -s TOOL_AUTH -f "$HOME/.tool/auth.json" -e toolAuth)

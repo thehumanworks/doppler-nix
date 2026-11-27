@@ -38,6 +38,7 @@ let
       lockDir ? null,
       lockFile ? null,
       ephemeral ? null,
+      syncInterval ? null,
       secrets ? [ ],
       flags ? [ ],
     }:
@@ -52,6 +53,7 @@ let
     ++ flag "lock-dir" lockDir
     ++ flag "lock-file" lockFile
     ++ switch ephemeral "--remove-on-exit" "--keep-on-exit"
+    ++ flag "sync-interval" (if syncInterval == null then null else toString syncInterval)
     ++ lib.concatMap (flag "only-secrets") secrets
     ++ flags;
 in
@@ -91,8 +93,9 @@ in
   # config before and after each run. Besides `name` and `program` it takes a `preset`
   # ("pi", "codex") and/or the settings of the file: `project`, `config`, `secret`,
   # `file`, `envelope`, `timeKey`, `perEntry`, `lockDir`, `lockFile`, `ephemeral` (remove
-  # the file when its last user exits), `secrets` (pass only these to `program`) and raw
-  # `flags`. See `doppler-auth-sync --help`.
+  # the file when its last user exits), `syncInterval` (seconds between Doppler reads while
+  # `program` runs; 0 syncs only before and after), `secrets` (pass only these to
+  # `program`) and raw `flags`. See `doppler-auth-sync --help`.
   withSyncedFile =
     {
       name,

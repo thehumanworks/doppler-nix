@@ -192,11 +192,24 @@ command's login file in step with one secret of that config:
 
 1. Before the command starts, credentials that are newer in Doppler are merged into the
    file.
-2. After it exits (also after Ctrl-C), credentials that are newer locally are written
+2. While it runs, a change to the file is written back within 2 seconds, and the secret
+   is read every `syncInterval` seconds (30) for credentials newer than the file's. A
+   refresh token that the provider replaces at each refresh (OpenAI's do) then stays
+   current on every machine, including one that starts or refreshes while another runs.
+   The run's messages wait until the command exits. A credential the command removes (a
+   logout) stays out of the file, but Doppler keeps it.
+3. After it exits (also after Ctrl-C), credentials that are newer locally are written
    back. The later `timeKey` wins; a credential without one (an API key) wins only if it
-   changed during the run. A sync never deletes a credential.
-3. With `ephemeral`, the file is removed once Doppler holds all of it and no other run
+   changed since the last sync. A sync never deletes a credential, so a logout lasts only
+   until the next run.
+4. With `ephemeral`, the file is removed once Doppler holds all of it and no other run
    or shell on the machine still uses it.
+
+Steps 2 and 3 apply only to what the launcher runs. A login made with the program itself
+(the unwrapped binary, or a session started before the launcher was installed) is synced
+by the next run if it carries a later `timeKey`, as an OAuth login does. An API key saved
+that way is replaced by Doppler's copy instead. For pi, log in with
+`pi auth login <provider>`: pi takes `pi login …` as a prompt.
 
 The file must be a JSON object. `withSyncedFile`, `launchers.<name>.syncedFile` and the
 entries of `shellHook`'s `files` take the same settings:
@@ -212,13 +225,15 @@ entries of `shellHook`'s `files` take the same settings:
 | `perEntry` | `--per-entry` / `--whole-file` | An object of credentials, each merged on its own (default), or one credential. |
 | `lockDir`, `lockFile` | `--lock-dir`, `--lock-file` | The lock the program itself takes on the file. |
 | `ephemeral` | `--remove-on-exit` / `--keep-on-exit` | Remove the file at the end (default: keep). |
+| `syncInterval` | `--sync-interval` | Seconds between reads of the secret while the command runs (default 30); `0` syncs only before and after. |
 | `secrets` | `--only-secrets` | Pass only these secrets to the command. |
 | `flags` | | Further options, as written. |
 
 In a dev shell there is no command to wrap, so `shellHook` does step 1 when the shell
-starts and steps 2 and 3 when it exits. That needs an interactive bash that runs its own
-exit trap: `nix develop`. Under direnv and `nix develop -c` only step 1 runs, and the
-hook says so; `doppler-auth-sync <settings> --push` does the rest by hand.
+starts and steps 3 and 4 when it exits, and skips step 2. That needs an interactive bash
+that runs its own exit trap: `nix develop`. Under direnv and `nix develop -c` only step 1
+runs, and the hook says so; `doppler-auth-sync <settings> --push` does the rest by hand.
+A launcher run inside the shell still does all four steps.
 
 ## Without Nix
 
