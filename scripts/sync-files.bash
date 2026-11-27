@@ -35,7 +35,11 @@ doppler_sync_file() {
       exec {fd}<&-
     fi
   fi
-  trap __doppler_sync_exit EXIT
+  # Keep an EXIT trap the shell already had: it runs after the write-back.
+  if [[ -z ${__doppler_sync_trap+x} ]]; then
+    __doppler_sync_trap=$(trap -p EXIT)
+    trap __doppler_sync_exit EXIT
+  fi
 }
 
 __doppler_sync_exit() {
@@ -47,4 +51,8 @@ __doppler_sync_exit() {
     eval "set -- ${!flags}"
     DOPPLER_AUTH_SYNC_BASE=${__doppler_sync_bases[i]} "$__doppler_sync" "$@" --push || true
   done
+  if [[ -n $__doppler_sync_trap ]]; then
+    eval "set -- $__doppler_sync_trap" # trap -- COMMAND EXIT
+    eval "$3"
+  fi
 }

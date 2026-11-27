@@ -146,11 +146,13 @@ echo "== shellHook files"
 reset
 put app dev '{"TOOL_AUTH": "{\"toolAuth\": {\"main\": {\"key\": \"k1\"}}}"}'
 # The inner shell exits first: the outer one still uses the file, so it stays until that exits.
-interactive -c 'source "$HOOK_files"
+interactive -c 'trap "echo \"the shell'"'"'s own trap\" >>\"\$OUT\"" EXIT
+  source "$HOOK_files"
   jq -c .main.key ~/.tool/auth.json >"$OUT"
   bash --norc -i -c "source \"\$HOOK_files\"; echo \"{\\\"main\\\": {\\\"key\\\": \\\"k2\\\"}}\" >~/.tool/auth.json" 2>/dev/null
   jq -c .main.key ~/.tool/auth.json >>"$OUT"' 2>"$T/err"
-is "the file is there in the shell and survives an inner shell" "$(tr '\n' ' ' <"$OUT")" '"k1" "k2" '
+is "the file is there in the shell and survives an inner shell; the shell's own exit trap still runs" \
+  "$(tr '\n' ' ' <"$OUT")" '"k1" "k2" the shell'"'"'s own trap '
 is "it is written back" "$(secret app dev TOOL_AUTH | jq -c .toolAuth.main.key)" '"k2"'
 is "it is removed when the last shell exits" "$(compact ~/.tool/auth.json)" "(none)"
 err=$(bash -c 'source "$HOOK_files"; jq -c .main.key ~/.tool/auth.json' 2>&1)
